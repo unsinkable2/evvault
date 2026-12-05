@@ -6,8 +6,11 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest import TestCase
+from unittest.mock import patch
 from uuid import uuid4
 
+import evauth
+import evgroups
 from evessa.contrib.authorisation.subjects import Subject, SubjectSet
 from evessa.contrib.users.access import Actor, OperatorScope
 from evessa.contrib.users.errors import AccessDenied
@@ -16,9 +19,9 @@ from pydewo.agent.lib.private_files import create_private_directory
 from evvault.access import VaultAccess
 from evvault.crypto import VaultCipher
 from evvault.models import (CREATE_BUNDLE, CREATE_ENTRY, ExecutionCaller, Member, ResourceGrant,
-                           VaultAction, VaultConflict, VaultIntegrityError, VaultKind, VaultNotFound)
+                           VaultAction, VaultConflict, VaultIntegrityError, VaultKind, VaultNotFound, VaultStorageError)
 from evvault.service import VaultService
-from evvault.storage import VaultStore
+from evvault.storage import VaultStore, VaultTransaction
 
 
 class TestDirectory:
@@ -51,7 +54,17 @@ class VaultFixture(TestCase):
         self.key = self.root / 'key'
         VaultCipher.generate_key_file(self.key)
         self.cipher = VaultCipher.from_file(self.key)
-        self.store = VaultStore.initialize(self.root / 'vault.db', self.cipher, operator='fixture')
+        accounts = self.root / 'accounts.db'
+        with closing(sqlite3.connect(accounts)) as db, db:
+            db.execute('CREATE TABLE accounts(id TEXT PRIMARY KEY NOT NULL, name TEXT)')
+            db.executemany('INSERT INTO accounts VALUES (?,?)', ((a.subject, label) for a, label in
+                ((self.actor, 'Owner'), (self.reader, 'Reader'))))
+        self.auth_settings = dict(database='sqlite:///' + str(accounts), user_table='accounts',
+                                  user_id_column='id', user_name_column='name')
+        evgroups.init_database(self.auth_settings)
+        evauth.init_database(self.auth_settings)
+        self.auth = self.enterContext(evauth.AuthManager(settings=self.auth_settings))
+        self.store = VaultStore.initialize(self.root / 'vault.db', self.cipher, operator='fixture', auth=self.auth)
         self.service = VaultService(store=self.store, cipher=self.cipher, access=self.access)
         self.execution = ExecutionCaller(self.reader.subject, self.pipeline, 'job-1')
 
@@ -76,6 +89,96 @@ class VaultFixture(TestCase):
 
 
 class VaultServiceTests(VaultFixture):
+    def test_visible_bundles_and_value_reads_honor_nested_roles_and_revocation(self):
+        entry = self.entry()
+        visible = self.bundle(entry, 'alpha')
+        hidden = self.bundle(entry, 'beta')
+        subject = Subject('user', self.reader.subject)
+        self.grant(hidden, subject, VaultAction.EDIT)
+        self.grant(entry, subject, VaultAction.REVEAL)
+        code = f'vault.bundle.{visible.resource.identifier}.view'
+        self.auth.create_role('readers', 'Readers', permission_codes=[code])
+        with evgroups.GroupManager(settings=self.auth_settings) as groups:
+            child = groups.create_group('child', user_ids=[self.reader.subject])
+            parent = groups.create_group('parent', subgroup_ids=[child.id])
+            self.auth.set_group_roles(parent.id, ['readers'])
+            with self.auth.as_user(self.reader.subject):
+                with patch.object(self.cipher, 'decrypt_value', side_effect=AssertionError('listed a secret')):
+                    self.assertEqual(self.service.getUserVisibleBundles(), (visible,))
+                self.assertEqual(self.service.reveal_bundle(self.reader, 'alpha', version=1)['password'],
+                                 'original credential')
+                groups.update_group_users(child.id, [])
+                self.assertEqual(self.service.getUserVisibleBundles(), ())
+                with self.assertRaises(AccessDenied):
+                    self.service.reveal_bundle(self.reader, 'alpha', version=1)
+        self.assertEqual(self.service.getUserVisibleBundles(self.actor), (visible, self.service.get_record(self.actor, hidden.resource)))
+
+    def test_committed_bundle_revocation_recovers_after_interrupted_publication(self):
+        entry = self.entry()
+        bundle = self.bundle(entry)
+        user = Subject('user', self.reader.subject)
+        self.grant(bundle, user, VaultAction.VIEW)
+        self.grant(entry, user, VaultAction.REVEAL)
+        publish = self.store.bundle_grants.publish
+        def interrupted(*args):
+            publish(*args)
+            raise evauth.errors.DatabaseError('interrupted after publishing')
+        with patch.object(self.store.bundle_grants, 'publish', side_effect=interrupted):
+            with self.assertRaisesRegex(VaultStorageError, 'pending'):
+                self.grant(bundle, user)
+            with self.assertRaises(VaultStorageError):
+                self.service.reveal_bundle(self.reader, 'deployment', version=1)
+        reopened = VaultStore.open(self.store.path, self.cipher).bind_auth(self.auth)
+        service = VaultService(store=reopened, cipher=self.cipher, access=self.access)
+        self.assertEqual(service.getUserVisibleBundles(self.reader), ())
+        with self.assertRaises(AccessDenied):
+            service.reveal_bundle(self.reader, 'deployment', version=1)
+        with closing(sqlite3.connect(reopened.path)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM vault_pending_bundle_grants').fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM vault_audit WHERE resource_id=? AND operation='replace_grants'",
+                                        (bundle.resource.identifier,)).fetchone()[0], 2)
+
+    def test_bundle_editor_detects_direct_account_edits_and_preserves_them_during_publication(self):
+        bundle = self.bundle(self.entry())
+        resource = bundle.resource
+        prefix = f'vault.bundle.{resource.identifier}.'
+        before = self.service.get_grants(self.actor, resource)
+        self.auth.set_user_permissions(self.reader.subject, [prefix + 'view'])
+        with self.assertRaises(VaultConflict):
+            self.service.replace_grants(self.actor, resource, grants=before, expected_revision=bundle.revision,
+                                        expected_grants=before)
+        original_publish = self.store.bundle_grants.publish
+        def publish_after_revoke(*args):
+            self.auth.set_user_permissions(self.reader.subject, [])
+            original_publish(*args)
+        current = self.service.get_grants(self.actor, resource)
+        machine = ResourceGrant(resource, Subject('pipeline', self.pipeline), VaultAction.USE)
+        with patch.object(self.store.bundle_grants, 'publish', side_effect=publish_after_revoke):
+            self.service.replace_grants(self.actor, resource, grants=(*current, machine),
+                                        expected_revision=bundle.revision, expected_grants=current)
+        self.assertEqual(set(self.service.get_grants(self.actor, resource)), {*before, machine})
+
+    def test_warm_listing_reads_one_bundle_metadata_batch_and_validates_exact_view_codes(self):
+        entry = self.entry()
+        visible = self.bundle(entry, 'first')
+        hidden = self.bundle(entry, 'second')
+        rights = [f'vault.bundle.{visible.resource.identifier}.view',
+                  *(f'vault.bundle.{hidden.resource.identifier}.{suffix}' for suffix in ('edit', 'use', 'extra.view')),
+                  f'vault.bundle.{hidden.resource.identifier.replace("-", "")}.view',
+                  f'other.{hidden.resource.identifier}.view', 'vault.bundle.invalid.view']
+        statements = []
+        connect = self.store._connect
+        def trace(path):
+            db = connect(path)
+            db.set_trace_callback(statements.append)
+            return db
+        with evauth.UserAuthManager.bind(lambda: rights), patch.object(self.store, '_connect', side_effect=trace):
+            self.assertEqual(self.service.getUserVisibleBundles(), (visible,))
+        selects = [s for s in statements if s.lstrip().startswith('SELECT')]
+        self.assertEqual(len(selects), 2)
+        self.assertEqual(sum('FROM vault_bundles' in s for s in selects), 1)
+        self.assertFalse(any('vault_entry_versions' in s for s in selects))
+
     def test_single_member_edit_preserves_other_restricted_references(self):
         first = self.entry()
         second = self.entry('second', 'other value')
@@ -87,6 +190,9 @@ class VaultServiceTests(VaultFixture):
                                    name='first', member=None, expected_revision=1)
         members = self.service.get_members(self.actor, bundle.resource.identifier, version=1)
         self.assertEqual([m['entry_id'] for m in members], [second.resource.identifier])
+        with self.assertRaises(AccessDenied):
+            self.service.get_members(self.reader, bundle.resource.identifier, version=1)
+        self.grant(bundle, Subject('user', self.reader.subject), VaultAction.VIEW, VaultAction.EDIT)
         hidden = self.service.get_members(self.reader, bundle.resource.identifier, version=1)
         self.assertIsNone(hidden[0]['entry_id'])
         self.assertIsNone(hidden[0]['entry_name'])
@@ -143,6 +249,25 @@ class VaultServiceTests(VaultFixture):
         with self.assertRaises(AccessDenied):
             self.service.reveal_entry(self.reader, entry.resource.identifier, version=1)
         self.assertEqual(self.service.reveal_entry(self.actor, entry.resource.identifier, version=1), 'edited without reveal')
+
+    def test_bundle_view_allows_both_reads_subject_to_entry_and_pipeline_grants(self):
+        entry = self.entry()
+        bundle = self.bundle(entry)
+        user = Subject('user', self.reader.subject)
+        pipeline = Subject('pipeline', self.pipeline)
+        self.grant(bundle, user, VaultAction.VIEW)
+        self.grant(entry, user, VaultAction.REVEAL)
+        self.assertEqual(self.service.reveal_bundle(self.reader, 'deployment', version=1)['password'],
+                         'original credential')
+        with self.assertRaises(AccessDenied):
+            self.service.use_bundle(self.reader, 'deployment', version=1)
+        self.grant(entry, user, VaultAction.USE)
+        self.grant(entry, pipeline, VaultAction.USE)
+        with self.assertRaises(AccessDenied):
+            self.service.read_bundle(self.execution, 'deployment', version=1)
+        self.grant(bundle, pipeline, VaultAction.USE)
+        self.assertEqual(self.service.read_value(self.execution, 'deployment', 'password', version=1),
+                         'original credential')
 
     def test_inconsistent_grants_save_warn_and_failed_read_is_not_partial(self):
         entry = self.entry()
@@ -260,7 +385,8 @@ class VaultServiceTests(VaultFixture):
         service = VaultService(store=self.store, cipher=cipher, access=self.access)
         self.assertEqual(len(service.use_bundle(self.actor, 'aliases', version=1)), 2)
         self.assertEqual(cipher.count, 1)
-        with self.assertRaises(AccessDenied):
+        with (patch.object(VaultTransaction, 'values', side_effect=AssertionError('fetched an inaccessible bundle')),
+              self.assertRaises(AccessDenied)):
             service.use_bundle(self.reader, 'aliases', version=1)
         self.assertEqual(cipher.count, 1)
 

@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 import os
 import sqlite3
+import evauth
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 
@@ -15,6 +16,14 @@ from test_vault_service import VaultFixture
 
 
 class VaultStorageTests(VaultFixture):
+    def test_store_rejects_another_evauth_layout_even_if_it_registered_the_same_vault_id(self):
+        settings = {**self.auth_settings, 'auth_prefix': 'second_'}
+        evauth.init_database(settings)
+        with evauth.AuthManager(settings=settings) as other:
+            other.resourceGrants(self.store.vault_id).initialize()
+            with self.assertRaises(VaultConfigurationError):
+                VaultStore.open(self.store.path, self.cipher).bind_auth(other, initialize=True)
+
     def test_missing_wrong_key_schema_and_existing_destination_fail(self):
         with self.assertRaises(FileExistsError):
             VaultStore.initialize(self.store.path, self.cipher, operator='again')

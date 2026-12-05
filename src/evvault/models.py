@@ -52,6 +52,18 @@ class VaultAction(StrEnum):
     MANAGE_PERMISSIONS = 'manage_permissions'
 
 
+BUNDLE_PERMISSIONS_PREFIX = 'vault.bundle.'
+HUMAN_BUNDLE_ACTIONS = (VaultAction.VIEW, VaultAction.EDIT, VaultAction.MANAGE_PERMISSIONS)
+
+
+def bundle_permission(action, subject_kind):
+    """Humans share one value-reading grant. Pipelines retain their execution-only grant."""
+    action = VaultAction(action)
+    if subject_kind != 'pipeline' and action in (VaultAction.USE, VaultAction.REVEAL):
+        return VaultAction.VIEW
+    return action
+
+
 def validate_name(value: str) -> str:
     if not isinstance(value, str) or re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', value) is None:
         raise ValueError('Names require 1–64 lowercase identifier characters.')
@@ -68,6 +80,20 @@ def validate_id(value: str) -> str:
     if not valid:
         raise ValueError('An identifier must be a canonical UUID.')
     return value
+
+
+def visible_bundle_ids(permission_codes):
+    identifiers = set()
+    for code in permission_codes:
+        prefix, separator, action = code.rpartition('.')
+        if action != VaultAction.VIEW or not separator or not prefix.startswith(BUNDLE_PERMISSIONS_PREFIX):
+            continue
+        identifier = prefix[len(BUNDLE_PERMISSIONS_PREFIX):]
+        try:
+            identifiers.add(validate_id(identifier))
+        except ValueError:
+            continue
+    return identifiers
 
 
 def validate_version(value: int) -> int:

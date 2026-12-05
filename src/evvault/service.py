@@ -2,12 +2,14 @@
 from dataclasses import asdict
 from itertools import islice
 
+from evauth import UserAuthManager
 from evessa.contrib.authorisation.subjects import SubjectSet
 from evessa.contrib.users.errors import AccessDenied
 
 from .access import GrantImpact, GrantIssue, MutationResult
-from .models import (Resource, MAX_MEMBERS, Member, SecretValues, VaultAction, VaultConflict, VaultKind,
-                     VaultNotFound, validate_description, validate_id, validate_name, validate_page,
+from .models import (BUNDLE_PERMISSIONS_PREFIX, Resource, ResourceGrant, HUMAN_BUNDLE_ACTIONS, MAX_MEMBERS,
+                     Member, SecretValues, VaultAction, VaultConfigurationError, VaultConflict, VaultKind,
+                     VaultNotFound, visible_bundle_ids, validate_description, validate_id, validate_name, validate_page,
                      validate_value, validate_version)
 
 
@@ -22,6 +24,8 @@ class VaultService:
     def __init__(self, *, store, cipher, access):
         # Validate the pair once: a separately supplied wrong cipher must not write unreadable entries.
         store.check_key(cipher)
+        if store.bundle_grants is None:
+            raise VaultConfigurationError('Migrate and bind the Vault to its configured evauth database before serving requests.')
         self.store = store
         self.cipher = cipher
         self.access = access
@@ -32,7 +36,7 @@ class VaultService:
 
     def _require(self, transaction, subjects, resource, action=None):
         record = transaction.get_record(resource)
-        grants = transaction.grants((resource,))
+        grants = transaction.grants((resource,), caller=subjects)
         if action is None:
             self.access.require_visible(subjects, resource, grants)
         else:
@@ -41,9 +45,28 @@ class VaultService:
 
     def list_records(self, actor, kind, *, offset=0, limit=50):
         validate_page(offset, limit)
+        if VaultKind(kind) == VaultKind.BUNDLE:
+            return self._visible_bundles(actor, offset, limit)
         subjects = self.access.resolve(actor)
         with self.store.transaction() as transaction:
             return transaction.list_records(VaultKind(kind), subjects, offset, limit)
+
+    def getUserVisibleBundles(self, actor=None):
+        """Return every bundle summary visible to this caller in bundle-name order."""
+        return self._visible_bundles(actor, 0, -1)
+
+    def hasUserVisibleBundle(self):
+        return bool(self._visible_bundles(None, 0, 1))
+
+    def _visible_bundles(self, actor, offset, limit):
+        if actor is not None:
+            self.access.resolve(actor)
+        with self.store.transaction() as transaction:
+            if actor is None:
+                codes = UserAuthManager.current().getPermissionsByPrefix(BUNDLE_PERMISSIONS_PREFIX)
+            else:
+                codes = self.store.bundle_grants.getPermissionsByPrefix(actor, BUNDLE_PERMISSIONS_PREFIX)
+            return transaction.bundle_summaries(visible_bundle_ids(codes), offset, limit)
 
     def get_record(self, actor, resource):
         subjects = self.access.resolve(actor)
@@ -54,7 +77,7 @@ class VaultService:
         subjects = self.access.resolve(actor)
         with self.store.transaction() as transaction:
             record = transaction.get_record(resource)
-            grants = transaction.grants((resource,))
+            grants = transaction.grants((resource,), caller=subjects)
             self.access.require_visible(subjects, resource, grants)
             return record, self.access.allowed(subjects, resource, grants)
 
@@ -92,10 +115,8 @@ class VaultService:
     def get_grants(self, actor, resource):
         subjects = self.access.resolve(actor)
         with self.store.transaction() as transaction:
-            transaction.get_record(resource)
-            grants = transaction.grants((resource,))
-            self.access.require(subjects, resource, VaultAction.MANAGE_PERMISSIONS, grants)
-            return grants
+            self._require(transaction, subjects, resource, VaultAction.MANAGE_PERMISSIONS)
+            return transaction.grants((resource,), inherited=False)
 
     def get_audit(self, actor, resource, *, offset=0, limit=50):
         validate_page(offset, limit)
@@ -149,7 +170,7 @@ class VaultService:
             transaction.insert_members(record.resource, version, members)
             transaction.replace_grants(record.resource, self.access.creator_grants(actor, record.resource))
             transaction.audit(actor.subject, 'create_bundle', record.resource, version,
-                {'members': [asdict(m) for m in members], 'creator_actions': [str(a) for a in VaultAction]})
+                {'members': [asdict(m) for m in members], 'creator_actions': [str(a) for a in HUMAN_BUNDLE_ACTIONS]})
             return MutationResult(record, self._impact(transaction, subjects, ((record.resource.identifier, version),)))
 
     def add_entry_version(self, actor, entry_id, *, version, value):
@@ -258,15 +279,17 @@ class VaultService:
         return [{'subject_kind': g.subject.kind, 'subject_id': g.subject.identifier, 'action': str(g.action)}
                 for g in grants]
 
-    def replace_grants(self, actor, resource, *, grants, expected_revision):
+    def replace_grants(self, actor, resource, *, grants, expected_revision, expected_grants=None):
         validate_version(expected_revision)
         subjects = self.access.resolve(actor)
         with self.store.transaction(write=True) as transaction:
             record = self._require(transaction, subjects, resource, VaultAction.MANAGE_PERMISSIONS)
             grants = self.access.validate_grants(resource, grants)
-            previous = transaction.grants((resource,))
+            previous = transaction.grants((resource,), inherited=False)
+            if expected_grants is not None and set(expected_grants) != set(previous):
+                raise VaultConflict('Permissions changed. Reload before saving.')
             record = transaction.edit_record(resource, record.description, expected_revision)
-            transaction.replace_grants(resource, grants)
+            transaction.replace_grants(resource, grants, previous=previous)
             transaction.audit(actor.subject, 'replace_grants', resource, None,
                 {'before': self._grant_details(previous), 'after': self._grant_details(grants),
                  'before_revision': expected_revision, 'after_revision': record.revision})
@@ -280,15 +303,16 @@ class VaultService:
         with self.store.transaction() as transaction:
             record = transaction.find_record(VaultKind.BUNDLE, name)
             resource = record.resource
+            for subjects in callers:
+                self.access.require(subjects, resource, action, transaction.grants((resource,), caller=subjects))
             transaction.version(resource, version)
             stored = transaction.values(resource.identifier, version, member)
             if member is not None and not stored:
                 raise VaultNotFound('The bundle member does not exist.')
             entries = {self._resource(VaultKind.ENTRY, v.member.entry_id) for v in stored}
-            resources = {resource, *entries}
-            grants = group_grants(transaction.grants(resources))
+            grants = group_grants(transaction.grants(entries))
             for subjects in callers:
-                for target in resources:
+                for target in entries:
                     self.access.require(subjects, target, action, grants.get(target, ()))
             # All checks pass before decryption; aliases share one decryption per entry/version.
             values = {}
@@ -374,8 +398,9 @@ class VaultService:
                 bundle = self._resource(VaultKind.BUNDLE, bundle_id)
                 members = transaction.members(bundle_id, version)
                 grants = group_grants(transaction.grants({bundle, *(self._resource(VaultKind.ENTRY, m.entry_id) for m in members)}))
-                visible = bool(self.access.allowed(viewer, bundle, grants.get(bundle, ())))
-                for grant in (g for g in grants.get(bundle, ()) if g.action in (VaultAction.USE, VaultAction.REVEAL)):
+                bundle_grants = grants.get(bundle, ())
+                visible = VaultAction.VIEW in self.access.allowed(viewer, bundle, transaction.grants((bundle,), caller=viewer))
+                for grant in self._value_grants(bundle_grants):
                     for member in members:
                         entry = self._resource(VaultKind.ENTRY, member.entry_id)
                         principal = grant.subject
@@ -401,3 +426,12 @@ class VaultService:
 
         page = tuple(islice(issues(), offset, offset + limit + 1))
         return GrantImpact(page[:limit], len(page) > limit)
+
+    @staticmethod
+    def _value_grants(grants):
+        for grant in grants:
+            if grant.subject.kind != 'pipeline' and grant.action == VaultAction.VIEW:
+                for action in (VaultAction.USE, VaultAction.REVEAL):
+                    yield ResourceGrant(grant.resource, grant.subject, action)
+            elif grant.action in (VaultAction.USE, VaultAction.REVEAL):
+                yield grant

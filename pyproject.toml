@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evvault"
-version = "0.1.0"
+version = "0.2.0"
 description = "Encrypted, versioned credential entries and bundles with per-resource grants"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["cryptography>=43,<49", "evessa", "pydewo-agent-lib"]
+dependencies = ["cryptography>=43,<49", "evauth>=0.1.4,<0.2", "evessa", "pydewo-agent-lib"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

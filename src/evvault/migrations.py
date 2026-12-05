@@ -1,8 +1,13 @@
-"""Offline operations for the version-1 access reset on a prepared SQLite copy."""
+"""Offline migrations for the historic access reset and the evauth bundle grant directory."""
+from contextlib import closing
+import json
+from uuid import uuid4
+
 from evessa.contrib.authorisation.subjects import Subject
 
-from .models import Resource, ResourceGrant, VaultAction, validate_id, validate_operator
-from .storage import TABLES, VaultTransaction
+from .bundle_grants import BundleGrants
+from .models import Resource, ResourceGrant, VaultAction, VaultKind, bundle_permission, validate_id, validate_operator
+from .storage import AUTH_BINDING, PENDING_BUNDLE_GRANTS, SCHEMA_VERSION, TABLES, VaultTransaction
 
 
 def check_grant_reset_schema(db):
@@ -52,3 +57,45 @@ def verify_grant_reset_rows(db, original_tables, compare_rows):
             compare_rows(db, table, f'id,{prefix}_name,{prefix}_description,created_at')
         else:
             compare_rows(db, table)
+
+
+def migrate_bundle_grants(store, auth, *, operator, user_key=str):
+    """Migrate an offline Vault to the configured evauth database and resume interrupted publication."""
+    validate_operator(operator)
+    target = BundleGrants(auth, store.vault_id, user_key=user_key)
+    with closing(store._connect(store.path)) as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        try:
+            version = connection.execute('PRAGMA user_version').fetchone()[0]
+            if version == 1:
+                connection.execute(PENDING_BUNDLE_GRANTS)
+                connection.execute(AUTH_BINDING)
+                old = VaultTransaction(connection)
+                count = 0
+                for row in connection.execute('SELECT id,revision FROM vault_bundles ORDER BY id'):
+                    resource = Resource(VaultKind.BUNDLE, row['id'])
+                    grants = old.grants((resource,))
+                    assignments = sorted({(g.subject.kind, g.subject.identifier, str(bundle_permission(g.action, g.subject.kind)))
+                                          for g in grants})
+                    connection.execute('INSERT INTO vault_pending_bundle_grants VALUES (?,?,?,?)',
+                        (row['id'], row['revision'], str(uuid4()), json.dumps({'add': assignments, 'remove': []})))
+                    count += 1
+                with target.editor.preview():
+                    target.editor.initialize()
+                    for row in connection.execute('SELECT * FROM vault_pending_bundle_grants'):
+                        target.publish(row['bundle_id'], json.loads(row['assignments']), row['revision'], row['change_id'])
+                connection.execute('INSERT INTO vault_auth_binding VALUES (1,?)', (target.editor.initialize(),))
+                connection.execute('DROP TABLE vault_bundle_grants')
+                connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+                old.audit(operator, 'migrate_bundle_grants', Resource('vault', store.vault_id), None,
+                          {'bundles': count, 'schema': SCHEMA_VERSION}, actor_kind='operator')
+            elif version != SCHEMA_VERSION:
+                raise ValueError('Unsupported vault schema for the bundle grant migration.')
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    store.version = SCHEMA_VERSION
+    store.bind_auth(auth, user_key=user_key, initialize=True)
+    with store.transaction():
+        pass  # Publish every committed assignment before reporting completion.

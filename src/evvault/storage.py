@@ -7,24 +7,31 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from evauth.errors import ConfigurationError, DatabaseError
 from evessa.contrib.authorisation.subjects import Subject
 from pydewo.agent.lib.instance_files import validate_private_directory
 from pydewo.agent.lib.private_files import create_private_file, open_private_file
 
-from .models import (Resource, ResourceGrant, Member, VaultAction, VaultConflict, VaultIntegrityError, VaultKind,
-                     VaultNotFound, VaultRecord, VaultStorageError, VersionRecord, validate_operator)
+from .bundle_grants import BundleGrants
+from .models import (Resource, ResourceGrant, Member, VaultAction, VaultConfigurationError, VaultConflict,
+                     VaultIntegrityError, VaultKind, VaultNotFound, VaultRecord, VaultStorageError,
+                     VersionRecord, validate_operator)
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_SECONDS = 3
 TABLES = {VaultKind.ENTRY: ('vault_entries', 'entry'), VaultKind.BUNDLE: ('vault_bundles', 'bundle')}
+PENDING_BUNDLE_GRANTS = '''CREATE TABLE vault_pending_bundle_grants (
+    bundle_id TEXT PRIMARY KEY NOT NULL REFERENCES vault_bundles(id), revision INTEGER NOT NULL,
+    change_id TEXT NOT NULL, assignments TEXT NOT NULL)'''
+AUTH_BINDING = 'CREATE TABLE vault_auth_binding (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL)'
 
 
 def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
-def schema_statements():
+def schema_statements(version=SCHEMA_VERSION):
     yield 'CREATE TABLE vault_meta (id INTEGER PRIMARY KEY CHECK(id=1), vault_id TEXT NOT NULL UNIQUE, key_check BLOB NOT NULL)'
     actions = ','.join(f"'{action}'" for action in VaultAction)
     for kind, (table, prefix) in TABLES.items():
@@ -37,6 +44,10 @@ def schema_statements():
             {prefix}_id TEXT NOT NULL REFERENCES {table}(id), version INTEGER NOT NULL CHECK(version>0),
             revision INTEGER NOT NULL CHECK(revision>0), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
             {value}, PRIMARY KEY({prefix}_id, version))'''
+        if kind == VaultKind.BUNDLE and version >= 2:
+            yield PENDING_BUNDLE_GRANTS
+            yield AUTH_BINDING
+            continue
         yield f'''CREATE TABLE vault_{prefix}_grants (
             {prefix}_id TEXT NOT NULL REFERENCES {table}(id),
             subject_kind TEXT NOT NULL CHECK(subject_kind IN ('user','group','pipeline')),
@@ -65,8 +76,11 @@ class StoredValue:
 
 
 class VaultTransaction:
-    def __init__(self, connection):
+    def __init__(self, connection, bundle_grants=None, *, version=1):
         self._connection = connection
+        self.bundle_grants = bundle_grants
+        self.schema_version = version
+        self.pending_grants = {}
 
     def get_record(self, resource: Resource) -> VaultRecord:
         table, prefix = TABLES[VaultKind(resource.kind)]
@@ -74,6 +88,14 @@ class VaultTransaction:
         if row is None:
             raise VaultNotFound('Vault object not found.')
         return VaultRecord(resource, row[f'{prefix}_name'], row[f'{prefix}_description'], row['revision'])
+
+    def bundle_summaries(self, identifiers, offset=0, limit=-1):
+        if not identifiers:
+            return ()
+        rows = self._connection.execute('''SELECT id,bundle_name,bundle_description,revision
+            FROM vault_bundles WHERE id IN (SELECT value FROM json_each(?))
+            ORDER BY bundle_name LIMIT ? OFFSET ?''', (json.dumps(tuple(identifiers)), limit, offset))
+        return tuple(VaultRecord(Resource(VaultKind.BUNDLE, row[0]), row[1], row[2], row[3]) for row in rows)
 
     def find_record(self, kind: VaultKind, name: str) -> VaultRecord:
         table, prefix = TABLES[kind]
@@ -197,11 +219,24 @@ class VaultTransaction:
         self._connection.executemany('INSERT INTO vault_bundle_members VALUES (?,?,?,?,?)',
             ((resource.identifier, version, m.name, m.entry_id, m.entry_version) for m in members))
 
-    def grants(self, resources):
+    def grants(self, resources, *, inherited=True, caller=None):
         result = []
         for kind, (_, prefix) in TABLES.items():
             ids = tuple(r.identifier for r in resources if r.kind == kind)
             if not ids:
+                continue
+            if kind == VaultKind.BUNDLE and self.schema_version >= 2:
+                if self.bundle_grants is None:
+                    raise VaultConfigurationError('Configure the evauth bundle grant store before opening bundles.')
+                stored = [identifier for identifier in ids if identifier not in self.pending_grants]
+                if caller is not None:
+                    for identifier in stored:
+                        result.extend(self.bundle_grants.for_caller(identifier, caller))
+                elif stored:
+                    result.extend(self.bundle_grants.grants(stored, inherited=inherited))
+                for identifier in ids:
+                    if identifier in self.pending_grants:
+                        result.extend(self.pending_grants[identifier][1])
                 continue
             marks = ','.join('?' for _ in ids)
             rows = self._connection.execute(f'''SELECT {prefix}_id,subject_kind,subject_id,action
@@ -210,7 +245,26 @@ class VaultTransaction:
             result.extend(ResourceGrant(Resource(kind, r[0]), Subject(r[1], r[2]), r[3]) for r in rows)
         return tuple(result)
 
-    def replace_grants(self, resource, grants):
+    def replace_grants(self, resource, grants, *, previous=None):
+        if resource.kind == VaultKind.BUNDLE and self.schema_version >= 2:
+            if self.bundle_grants is None:
+                raise VaultConfigurationError('Configure the evauth bundle grant store before editing bundles.')
+            grants = tuple(grants)
+            revision = self.get_record(resource).revision
+            if resource.identifier in self.pending_grants:
+                before = self.pending_grants[resource.identifier][0]
+            else:
+                before = set(self.grants((resource,), inherited=False) if previous is None else previous)
+            after = set(grants)
+            def assignments(items):
+                return sorted((g.subject.kind, g.subject.identifier, str(g.action)) for g in items)
+            changes = {'add': assignments(after - before), 'remove': assignments(before - after)}
+            self._connection.execute('''INSERT INTO vault_pending_bundle_grants VALUES (?,?,?,?)
+                ON CONFLICT(bundle_id) DO UPDATE SET revision=excluded.revision,
+                change_id=excluded.change_id,assignments=excluded.assignments''',
+                (resource.identifier, revision, str(uuid4()), json.dumps(changes)))
+            self.pending_grants[resource.identifier] = (before, grants)
+            return
         _, prefix = TABLES[VaultKind(resource.kind)]
         self._connection.execute(f'DELETE FROM vault_{prefix}_grants WHERE {prefix}_id=?', (resource.identifier,))
         self._connection.executemany(f'INSERT INTO vault_{prefix}_grants VALUES (?,?,?,?)',
@@ -247,9 +301,35 @@ class VaultTransaction:
 
 class VaultStore:
     """A database handle without a retained connection or encryption key."""
-    def __init__(self, path: Path, vault_id: str):
+    def __init__(self, path: Path, vault_id: str, version=SCHEMA_VERSION):
         self.path = path
         self.vault_id = vault_id
+        self.version = version
+        self.bundle_grants = None
+
+    def bind_auth(self, auth, *, user_key=str, initialize=False):
+        if self.version != SCHEMA_VERSION:
+            raise VaultConfigurationError('Migrate the existing bundle grants before starting this Vault.')
+        grants = BundleGrants(auth, self.vault_id, user_key=user_key)
+        connection = self._connect(self.path)
+        try:
+            if initialize:
+                connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT binding FROM vault_auth_binding WHERE id=1').fetchone()
+            if row is None:
+                if not initialize:
+                    raise VaultConfigurationError('Run the bundle grant migration to enroll this Vault in evauth.')
+                binding = grants.editor.initialize()
+                connection.execute('INSERT INTO vault_auth_binding VALUES (1,?)', (binding,))
+            else:
+                grants.editor.verify(row['binding'])
+            connection.commit()
+        except (ConfigurationError, DatabaseError) as error:
+            raise VaultConfigurationError('Cannot open this Vault’s grant directory in the configured evauth database.') from error
+        finally:
+            connection.close()
+        self.bundle_grants = grants
+        return self
 
     @staticmethod
     def _connect(path):
@@ -260,7 +340,7 @@ class VaultStore:
         return connection
 
     @classmethod
-    def initialize(cls, path: Path, cipher, *, operator: str):
+    def initialize(cls, path: Path, cipher, *, operator: str, auth=None, user_key=str):
         validate_operator(operator)
         validate_private_directory(path.parent)
         create_private_file(path, b'')
@@ -283,7 +363,8 @@ class VaultStore:
             raise
         finally:
             connection.close()
-        return cls(path, vault_id)
+        store = cls(path, vault_id)
+        return store if auth is None else store.bind_auth(auth, user_key=user_key, initialize=True)
 
     @classmethod
     def open(cls, path: Path, cipher):
@@ -292,18 +373,22 @@ class VaultStore:
             pass
         connection = cls._connect(path)
         try:
-            if connection.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
+            version = connection.execute('PRAGMA user_version').fetchone()[0]
+            if version not in (1, SCHEMA_VERSION):
                 raise VaultIntegrityError('Unsupported vault schema; no automatic migration will be attempted.')
             row = connection.execute('SELECT vault_id,key_check FROM vault_meta WHERE id=1').fetchone()
             if row is None:
                 raise VaultIntegrityError('The vault key check is missing.')
             cipher.verify_key(row['vault_id'], row['key_check'])
             expected = {'vault_meta', 'vault_entries', 'vault_entry_versions', 'vault_entry_grants',
-                        'vault_bundles', 'vault_bundle_versions', 'vault_bundle_grants', 'vault_bundle_members', 'vault_audit'}
+                        'vault_bundles', 'vault_bundle_versions', 'vault_bundle_members', 'vault_audit'}
+            expected.add('vault_pending_bundle_grants' if version == SCHEMA_VERSION else 'vault_bundle_grants')
+            if version == SCHEMA_VERSION:
+                expected.add('vault_auth_binding')
             tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not expected <= tables:
                 raise VaultIntegrityError('The vault schema is incomplete.')
-            return cls(path, row['vault_id'])
+            return cls(path, row['vault_id'], version)
         except sqlite3.DatabaseError:
             raise VaultIntegrityError('Cannot read the vault schema.') from None
         finally:
@@ -313,22 +398,52 @@ class VaultStore:
     def transaction(self, *, write=False):
         connection = self._connect(self.path)
         try:
+            while True:
+                connection.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+                if (self.bundle_grants is None or not connection.execute(
+                        'SELECT 1 FROM vault_pending_bundle_grants LIMIT 1').fetchone()):
+                    break
+                connection.rollback()
+                self._publish_pending(connection)
             if not write:
                 connection.execute('PRAGMA query_only=ON')
-            connection.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-            yield VaultTransaction(connection)
+            transaction = VaultTransaction(connection, self.bundle_grants, version=self.version)
+            yield transaction
             connection.commit()
+            if transaction.pending_grants:
+                self._publish_pending(connection)
         except sqlite3.IntegrityError:
             connection.rollback()
             raise VaultConflict('A vault name, version or reference conflicts with current data.') from None
         except sqlite3.DatabaseError:
             connection.rollback()
-            raise VaultStorageError('The vault database operation failed or remained busy; no changes were saved.') from None
+            raise VaultStorageError('The Vault database is unavailable. Reload before retrying the operation.') from None
+        except (ConfigurationError, DatabaseError) as error:
+            connection.rollback()
+            raise VaultStorageError('The configured evauth grant database is unavailable.') from error
         except BaseException:
             connection.rollback()
             raise
         finally:
             connection.close()
+
+    def _publish_pending(self, connection):
+        """Complete committed edits before authorising another read, including after a crash."""
+        connection.execute('BEGIN IMMEDIATE')
+        try:
+            rows = connection.execute('SELECT * FROM vault_pending_bundle_grants ORDER BY bundle_id')
+            for row in rows:
+                self.bundle_grants.publish(row['bundle_id'], json.loads(row['assignments']),
+                                           row['revision'], row['change_id'])
+                connection.execute('DELETE FROM vault_pending_bundle_grants WHERE bundle_id=?', (row['bundle_id'],))
+            connection.commit()
+        except (ConfigurationError, DatabaseError, ValueError) as error:
+            connection.rollback()
+            raise VaultStorageError('Vault has a pending bundle permission change. Restore access to its '
+                                    'configured evauth database and retry to finish it.') from error
+        except BaseException:
+            connection.rollback()
+            raise
 
     def check_key(self, cipher):
         connection = self._connect(self.path)

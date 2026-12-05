@@ -15,11 +15,17 @@ def operator_label(value):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def main(argv=None, *, load_config=VaultConfig.load):
+def main(argv=None, *, load_config=VaultConfig.load, migrate_grants=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     keygen = commands.add_parser('keygen', help='Create one new private key file; never overwrite.')
     keygen.add_argument('--destination', required=True, type=Path)
+    if migrate_grants is not None:
+        migrate = commands.add_parser('migrate-bundle-grants', help='Enroll the Vault or move existing bundle grants to evauth.')
+        migrate.add_argument('--settings', required=True, type=Path)
+        migrate.add_argument('--operator', required=True, type=operator_label)
+        migrate.add_argument('--service-stopped', action='store_true', required=True,
+                             help='Confirm that every process writing to this instance has stopped.')
     for name in ('init', 'verify', 'backup', 'rotate-key'):
         command = commands.add_parser(name)
         command.add_argument('--settings', required=True, type=Path)
@@ -45,7 +51,10 @@ def main(argv=None, *, load_config=VaultConfig.load):
             print('Initialized the vault database.')
             return 0
         store = VaultStore.open(config.database_file, cipher)
-        if args.command == 'verify':
+        if args.command == 'migrate-bundle-grants':
+            migrate_grants(store, args.settings, args.operator)
+            print('Verified the Vault bundle grant directory in the configured evauth database.')
+        elif args.command == 'verify':
             print(f'Verified the vault and {store.verify(cipher)} encrypted values.')
         elif args.command == 'backup':
             count = store.backup(args.destination.absolute(), cipher)

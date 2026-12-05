@@ -6,8 +6,8 @@ from typing import Protocol
 from evessa.contrib.authorisation.subjects import Subject, SubjectSet
 from evessa.contrib.users.errors import AccessDenied
 
-from .models import (CREATE_BUNDLE, CREATE_ENTRY, ExecutionCaller, Resource, ResourceGrant,
-                     VaultAction, VaultKind, VaultRecord, validate_id)
+from .models import (CREATE_BUNDLE, CREATE_ENTRY, HUMAN_BUNDLE_ACTIONS, ExecutionCaller, Resource, ResourceGrant,
+                     VaultAction, VaultKind, VaultRecord, bundle_permission, validate_id)
 
 
 class PrincipalDirectory(Protocol):
@@ -48,10 +48,14 @@ class VaultAccess:
                 raise TypeError('Supply vault grant records.')
             if grant.resource == resource and grant.subject in subjects.subjects:
                 actions.add(grant.action)
+                if (resource.kind == VaultKind.BUNDLE and grant.subject.kind != 'pipeline'
+                        and grant.action == VaultAction.VIEW):
+                    actions.update((VaultAction.USE, VaultAction.REVEAL))
         return frozenset(actions)
 
     def require_visible(self, subjects, resource, grants):
-        if not self.allowed(subjects, resource, grants):
+        actions = self.allowed(subjects, resource, grants)
+        if not actions or (resource.kind == VaultKind.BUNDLE and VaultAction.VIEW not in actions):
             raise AccessDenied('This vault object is not available.')
 
     def require(self, subjects, resource, action, grants):
@@ -74,11 +78,15 @@ class VaultAccess:
         if len(set(grants)) != len(grants):
             raise ValueError('Duplicate vault grant.')
         self.principals.require({g.subject for g in grants})
+        if resource.kind == VaultKind.BUNDLE:
+            return tuple(dict.fromkeys(ResourceGrant(resource, g.subject, bundle_permission(g.action, g.subject.kind))
+                                       for g in grants))
         return grants
 
     @staticmethod
     def creator_grants(actor, resource):
-        return tuple(ResourceGrant(resource, Subject('user', actor.subject), action) for action in VaultAction)
+        actions = HUMAN_BUNDLE_ACTIONS if resource.kind == VaultKind.BUNDLE else VaultAction
+        return tuple(ResourceGrant(resource, Subject('user', actor.subject), action) for action in actions)
 
 
 @dataclass(frozen=True)
