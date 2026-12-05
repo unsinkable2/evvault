@@ -11,3 +11,7 @@ The standalone wheel reopened a disposable pre-extraction database with the orig
 On Linux `hp840g6`, `thomas` with Codex implemented schema version 2. Vault imports existing bundle grants into the host's configured evauth store. Bundle view permits human listing, consumption and reveal, subject to each entry check. The migration validates all assignments before replacing the old table. Pending grant edits survive interruption, and a concurrent account-side revocation survives publication.
 
 The Vault suite ran 31 tests on Linux. Thirty passed and the native Windows ACL test was skipped. A cached listing of 60 visible bundles out of 120 used one metadata query, one pending-change check and zero evauth queries per call across 100 runs. The median was 1.849 ms in this disposable SQLite fixture. [Pagination TODO](TODO.md)
+
+## 2026-12-05T20:13:21+01:00 — Prepare the evvault checkout for Projects
+
+On Linux `hp840g6`, Codex working as `thomas` verified the Git object database at `2de12ad` and updated the engineering standards link for a checkout alongside `engineering-standards`.
