@@ -1,0 +1,4 @@
+# The parent directories must already exist and have private access permissions.
+[evvault]
+database_file = private/vault.sqlite3
+key_file = private/vault.key
