@@ -15,3 +15,7 @@ The Vault suite ran 31 tests on Linux. Thirty passed and the native Windows ACL 
 ## 2026-12-05T20:13:21+01:00 — Prepare the evvault checkout for Projects
 
 On Linux `hp840g6`, Codex working as `thomas` verified the Git object database at `2de12ad` and updated the engineering standards link for a checkout alongside `engineering-standards`.
+
+## 2026-12-10T22:40:31+01:00 — Align the EV Auth dependency
+
+On Linux `hp840g6`, Codex working as `thomas` pinned EV Vault to `evauth==0.1.0.dev0` and verified that EV Vault, EVessa and ModulePrime Portal all require the exact version declared by the local EV Auth checkout. Runtime integration remains pending.
