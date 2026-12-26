@@ -32,8 +32,10 @@ class VaultAccess:
     def execution_subjects(self, execution: ExecutionCaller):
         if not isinstance(execution, ExecutionCaller):
             raise TypeError('Runtime reads require a trusted ExecutionCaller.')
-        return (self.subjects.resolveCurrent(execution.user_id),
-                SubjectSet(frozenset((Subject('pipeline', execution.pipeline_id),))))
+        self.subjects.resolveCurrent(execution.user_id)  # Reject inactive runners.
+        pipeline = SubjectSet(frozenset((Subject('pipeline', execution.pipeline_id),)))
+        self.principals.require(pipeline.subjects)
+        return pipeline
 
     def require_create(self, actor, kind):
         self.application_policy.require(actor, CREATE_ENTRY if kind == VaultKind.ENTRY else CREATE_BUNDLE)
@@ -70,7 +72,8 @@ class VaultAccess:
             if not isinstance(grant, ResourceGrant) or grant.resource != resource:
                 raise ValueError('Every grant must belong to the selected vault object.')
             VaultAction(grant.action)
-            validate_id(grant.subject.identifier)
+            if grant.subject.kind != 'group':
+                validate_id(grant.subject.identifier)
             if grant.subject.kind not in ('user', 'group', 'pipeline'):
                 raise ValueError('Vault grants require a user, group or pipeline.')
             if grant.subject.kind == 'pipeline' and grant.action != VaultAction.USE:

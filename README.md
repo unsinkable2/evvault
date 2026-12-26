@@ -1,6 +1,6 @@
 # evvault
 
-evvault is an embedded Python credential store for named entries and bundles. A bundle pins each member to an entry version. Vault stores the encrypted values, membership and entry grants. The host's configured evauth database stores bundle permissions.
+evvault is an embedded Python credential store for named entries and bundles. A bundle pins each member to an entry version. Vault stores the encrypted values, membership and audit events. EV Auth stores entry and bundle grants.
 
 ## Installation and maintenance
 
@@ -16,7 +16,7 @@ The CLI also provides `backup` and `rotate-key`. For a recoverable instance, bac
 
 ## Embedding the service
 
-During setup, call `evauth.init_database(settings)` with the host's configured authorization settings. Open the Vault with its key, then call `evvault.migrations.migrate_bundle_grants(store, auth, operator=...)` using that database's `AuthManager`. This enrolls a new store or imports existing bundle grants while the host is stopped. For an existing store, back up both databases first. Each subsequent startup uses `VaultStore.open(path, cipher).bind_auth(auth)`. Hosts whose user table uses a different physical UUID representation supply the same `user_key` converter at setup and startup.
+Initialize EV Auth with `evauth.initial_setup(settings_path)` and register principals before granting access. For a new Vault, call `store.bind_auth(auth, initialize=True)` once. Subsequent opens use `store.bind_auth(auth)`. Supply the same `user_key` converter at both stages if the host stores UUIDs differently. ModulePrime handles enrollment in its own initialization command.
 
 Pass the bound store and cipher to `VaultService(store=..., cipher=..., access=...)`. Construct `VaultAccess` with three host collaborators.
 
@@ -26,11 +26,9 @@ Pass the bound store and cipher to `VaultService(store=..., cipher=..., access=.
 | Principal directory | `require(subjects)` validates grant recipients. `group_users(group_id, offset=..., limit=...)` pages through active users for grant-impact reporting. |
 | Application policy | `require(actor, permission)` authorises creation of entries and bundles. The authenticated actor carries its user UUID in `subject`. |
 
-With an authenticated caller bound by `with auth.as_user(user_id):`, `service.getUserVisibleBundles()` returns every visible summary in name order. Vault filters the caller's cached `vault.bundle.` codes for a canonical bundle UUID and the exact `.view` action, then fetches the matching metadata. The portal can also bind its existing request permission cache with `UserAuthManager.bind(provider)`.
+Pass an authenticated actor to `service.getUserVisibleBundles(actor)`. Human bundle `view` allows use and reveal subject to each entry's corresponding permission. For execution, the trusted host supplies the active runner and pipeline. The runner needs execute access to that pipeline. The pipeline needs use access to the bundle and each requested entry. Running a pipeline confers no direct reveal right.
 
-Human bundle `view` permits listing, use and reveal. The migration maps existing user and group `view`, `use` and `reveal` grants to that action. Each requested entry still requires `use` for consumption or `reveal` for plaintext display. Execution reads also require an independent pipeline `use` grant on the bundle and each requested entry. Each read checks these permissions before decryption.
-
-Bundle grant edits persist a pending change and its audit together in Vault. Vault publishes the assignments to evauth before returning success. After interruption, the next operation completes the pending change using the same change ID. Restore both databases together to recover matching grant and audit history.
+Entry and bundle grant edits persist a pending change and its audit together in Vault. Vault publishes the assignments to evauth before returning success. After interruption, the next operation completes the pending change using the same change ID. Restore both databases together to recover matching grant and audit history.
 
 The library uses Evessa's shared subject types, Pydewo's private-file helpers, and `cryptography`. Storage, transactions, grant evaluation, encryption, mutation audit and maintenance live here. [Service](src/evvault/service.py) · [Access](src/evvault/access.py)
 

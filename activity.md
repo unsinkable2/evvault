@@ -19,3 +19,7 @@ On Linux `hp840g6`, Codex working as `thomas` verified the Git object database a
 ## 2026-12-10T22:40:31+01:00 — Align the EV Auth dependency
 
 On Linux `hp840g6`, Codex working as `thomas` pinned EV Vault to `evauth==0.1.0.dev0` and verified that EV Vault, EVessa and ModulePrime Portal all require the exact version declared by the local EV Auth checkout. Runtime integration remains pending.
+
+At 2026-12-26T15:26:35+01:00 on Linux hp840g6, Codex working as thomas implemented the principal-based EV Auth integration. Keep encrypted records and pending changes with their audit in Vault. Publish entry and bundle grants to EV Auth with protection against replay and principal reuse. Check runner execution and pipeline use independently. 30 tests passed and one Windows-specific test was skipped. Native Windows verification and final cleanup review remain pending.
+
+At 2026-12-26T15:42:26+01:00 on Linux hp840g6, Codex working as thomas completed the principal migration cleanup. Removed the retired migration module and old version arguments. Bundle reads check the effective principal once across the bundle and its requested entries before decryption. Verified a pipeline role grant and subsequent revocation. The suite ran 32 tests in 15.4 seconds, with 31 passing and the native Windows key ACL test skipped on Linux. Native Windows verification remains pending.
